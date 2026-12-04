@@ -8,6 +8,7 @@ library(shiny)    # 웹 앱의 화면(UI)과 서버 로직을 만든다.
 library(magick)   # 사진을 읽고 64 x 64 흑백 이미지로 바꾼다.
 library(ggplot2)  # PCA 점수 지도와 막대그래프를 그린다.
 library(dplyr)    # Data 1을 필터링하고 그룹별 통계를 계산한다.
+library(plotly)    # Data 1·2의 지도와 산점도에서 hover와 선택을 제공한다.
 library(irlba)    # 큰 이미지 행렬에서 앞쪽 주성분만 빠르게 계산한다.
 library(scales)   # 그래프의 비율을 백분율 형식으로 표시한다.
 # 업로드할 수 있는 사진의 최대 크기를 10MB로 제한한다.
@@ -41,8 +42,29 @@ metadata_path <- "shoes_meta.csv"
 selfcheck_dir <- "selfcheck"
 # 파일명에 이름과 종류를 적은 팀원 사진 폴더이다.
 our_shoes_dir <- "our_shoes"
-# 탭 4에서 분석하는 Spotify 데이터 파일이다.
-data1_path <- "data1.csv"
+# Data 1·2 탭에서 사용하는 사전 계산 Spotify·이동 네트워크 파일이다.
+# 배포 폴더의 analysis_data에 파일이 있으면 그것을, 없으면 상위 폴더의 analysis_data를 파일별로 사용한다.
+# (폴더만 있고 파일이 없는 경우에도 Data 1·2가 비활성화되지 않도록 파일 단위로 확인한다.)
+analysis_candidates <- c("analysis_data", file.path("..", "analysis_data"))
+find_data <- function(...) {
+  for (root in analysis_candidates) {
+    path <- file.path(root, ...)
+    if (file.exists(path)) return(path)
+  }
+  file.path(analysis_candidates[1], ...)
+}
+network_entries_path <- find_data("02_derived", "migration_network", "track_country_first_entries_2017_2022.csv")
+network_routes_path <- find_data("02_derived", "migration_network", "chart_transition_vs_migration_edges_2017_2022.csv")
+network_codes_path <- find_data("02_derived", "migration_network", "matched_markets.csv")
+network_qap_path <- find_data("02_derived", "migration_network", "qap_robustness_summary.csv")
+network_exceptions_path <- find_data("02_derived", "migration_network", "migration_chart_route_exceptions.csv")
+network_regional_path <- find_data("02_derived", "migration_network", "region_opportunity_adjusted_summary.csv")
+network_stream_qap_path <- find_data("02_derived", "migration_network", "initial_stream_qap", "qap_by_initial_stream_group.csv")
+# UN 지역 조회표: code/export_market_un_regions.py가 기존 분석과 같은 Natural Earth REGION_UN으로 만든다.
+network_regions_path <- find_data("02_derived", "migration_network", "app_support", "market_un_regions.csv")
+similarity_summary_path <- find_data("02_derived", "migration_network", "chart_similarity", "country_pair_chart_similarity_summary.csv")
+similarity_qap_path <- find_data("02_derived", "migration_network", "chart_similarity", "chart_similarity_migration_qap.csv")
+similarity_coverage_path <- find_data("02_derived", "migration_network", "chart_similarity", "country_month_coverage.csv")
 
 # 핵심 데이터가 없으면 뒤에서 이해하기 어려운 오류가 나므로 시작할 때 확인한다.
 if (!dir.exists(catalog_dir) || !file.exists(metadata_path)) {
@@ -239,40 +261,168 @@ our_info <- if (length(our_paths)) do.call(rbind, lapply(our_paths, parse_our_sh
   data.frame(path = character(), file = character(), member = character(), category = character())
 }
 
-# Project 1 데이터는 선택 사항이므로 파일이 있을 때만 읽는다.
-# 읽기 오류가 나면 앱 전체를 중단하지 않고 NULL로 처리한다.
-data1 <- if (file.exists(data1_path)) {
-  tryCatch(read.csv(data1_path, stringsAsFactors = FALSE), error = function(e) NULL)
-} else NULL
-if (!is.null(data1)) {
-  # 현재 필터와 국가 도달 분석에 실제로 쓰는 세 열만 검사한다.
-  data1_required <- c(
-    "entry_year", "active_chart_days_90", "countries_entered_90"
-  )
-  if (!all(data1_required %in% names(data1))) {
-    stop("data1.csv does not have the expected Project 1 Spotify columns.")
-  }
-  # 최초 90일 동안 차트에 등장한 누적 일수를 4개 그룹으로 구분한다.
-  data1$duration_group <- cut(
-    data1$active_chart_days_90,
-    breaks = c(0, 7, 30, 60, 90),
-    labels = c("1-7 days", "8-30 days", "31-60 days", "61-90 days")
-  )
-  # 진입 국가 수를 3개 그룹으로 구분한다.
-  data1$reach_group <- cut(
-    data1$countries_entered_90,
-    breaks = c(0, 1, 9, Inf),
-    labels = c("1 country", "2-9 countries", "10+ countries")
-  )
-}
-# 연도 선택 메뉴에 "All years"와 실제 데이터의 연도들을 넣는다.
-data1_year_choices <- if (is.null(data1)) "All years" else {
-  # 중복 없는 진입 연도를 작은 순서부터 정렬한다.
-  years <- sort(unique(data1$entry_year))
-  # 화면에는 All years를 보여주고 서버에는 All을 전달하며, 연도도 선택지에 추가한다.
-  c("All years" = "All", setNames(as.character(years), years))
+# Spotify chart diffusion and international mobility files are derived in advance.
+# The 10 GB source chart is never loaded by the app.
+
+# ---- Data 2 공통 문구: Streamlit(app.py)의 같은 이름 상수와 문장을 맞춘다 ---------------
+TXT_DISPLAY_SAMPLE <- "방향 경로 표시 자료: 72개 시장·5,112 방향쌍 (BY·IL은 2017–2022 차트 최초 진입 기록이 없어 전이 0인 경로로만 포함)"
+TXT_TRANSITION_QAP <- "방향 전이 QAP: 70개 시장·4,830쌍 · 999회 순열 · 출발/도착 시장 효과, 로그 지리 거리, 같은 UN 지역 통제"
+TXT_SIMILARITY_QAP <- "차트 유사성 QAP: 56개국·1,540쌍 · 999회 순열"
+TXT_STREAM <- "스트리밍 층화는 각 곡의 첫 차트 진입일 스트리밍 기준(낮음·중간·높음)이며, 첫 7일 스트리밍을 통제한 결과가 아닙니다. 그룹 간 r 차이는 검정하지 않았습니다."
+TXT_CAUSAL <- "이주량은 모델 추정치이며, 이 분석은 연관성을 보여줄 뿐 인과를 뜻하지 않습니다."
+TXT_STRENGTH <- "국가별 in/out 강도는 차트에서 먼저/나중에 관찰된 연결 역할의 요약이며, 실제 음악 발견·전파를 증명하지 않습니다."
+TXT_CONTRAST <- "방향 전이(이주 연결과 양의 연관)와 차트 구성 유사성(이주량과 뚜렷한 연관 없음)은 단위·표본·질문이 다른 별개의 결과입니다."
+QUADRANTS <- c("이주·전이 모두 많음", "이주 많음·전이 적음", "이주 적음·전이 많음", "이주·전이 모두 적음")
+IN_COLOR <- "#2B7A9B"
+OUT_COLOR <- "#D9822B"
+REGION_TYPE_COLORS <- c("지역 내" = "#D97757", "지역 간" = "#557A95")
+GEO_LAYOUT <- list(showland = TRUE, landcolor = "#F1F3F5", showcountries = TRUE, countrycolor = "#D0D4D9",
+                   projection = list(type = "natural earth"))
+
+fmt_r <- function(x) sprintf("%.3f", x)
+fmt_p <- function(x) sub("^0", "", sprintf("%.3f", x))
+
+# 방향쌍 표에 UN 지역, 기회 보정 기대값, 사분면, 역방향 값을 붙인다 (원본 CSV는 바꾸지 않음).
+enrich_routes <- function(routes, regions) {
+  region <- setNames(regions$un_region, regions$spotify_iso2)
+  d <- routes
+  d$source_region <- unname(region[d$source_market]); d$source_region[is.na(d$source_region)] <- "Other"
+  d$target_region <- unname(region[d$target_market]); d$target_region[is.na(d$target_region)] <- "Other"
+  d$region_type <- ifelse(d$source_region == d$target_region, "지역 내", "지역 간")
+  # 기대값 = 출발국 전체 유출 × 도착국 전체 유입 / 전체 전이 (secondary_migration_robustness_checks.py와 같은 정의)
+  out_s <- ave(d$chart_transition_tracks, d$source_market, FUN = sum)
+  in_s <- ave(d$chart_transition_tracks, d$target_market, FUN = sum)
+  d$expected_transitions <- out_s * in_s / sum(d$chart_transition_tracks)
+  d$obs_exp_ratio <- ifelse(d$expected_transitions > 0, d$chart_transition_tracks / d$expected_transitions, NA_real_)
+  d$log_transitions <- log1p(d$chart_transition_tracks)
+  # 사분면 기준은 필터와 무관하게 72개 시장 전체 방향쌍의 중앙값으로 고정한다.
+  mig_high <- d$migration_flow_log1p >= median(d$migration_flow_log1p)
+  chart_high <- d$log_transitions >= median(d$log_transitions)
+  d$quadrant <- ifelse(mig_high & chart_high, QUADRANTS[1], ifelse(mig_high, QUADRANTS[2], ifelse(chart_high, QUADRANTS[3], QUADRANTS[4])))
+  d$route_label <- paste(d$source_market, d$target_market, sep = " → ")
+  reverse_row <- match(paste(d$target_market, d$source_market), paste(d$source_market, d$target_market))
+  d$reverse_transitions <- d$chart_transition_tracks[reverse_row]
+  d$reverse_migration <- d$migration_flow_estimate[reverse_row]
+  qap_markets <- regions$spotify_iso2[as.logical(regions$in_transition_qap_sample)]
+  d$in_qap_sample <- d$source_market %in% qap_markets & d$target_market %in% qap_markets
+  d
 }
 
+country_strength <- function(d) {
+  markets <- sort(unique(c(d$source_market, d$target_market)))
+  out_s <- tapply(d$chart_transition_tracks, factor(d$source_market, markets), sum, default = 0)
+  in_s <- tapply(d$chart_transition_tracks, factor(d$target_market, markets), sum, default = 0)
+  s <- data.frame(market = markets, out_strength = as.numeric(out_s), in_strength = as.numeric(in_s))
+  s$total_strength <- s$out_strength + s$in_strength
+  s$balance <- ifelse(s$total_strength > 0, (s$out_strength - s$in_strength) / s$total_strength, NA_real_)
+  s
+}
+
+region_matrix <- function(d) {
+  m <- d %>% group_by(source_region, target_region) %>%
+    summarise(pairs = n(), observed = sum(chart_transition_tracks), expected = sum(expected_transitions), .groups = "drop")
+  m$ratio <- ifelse(m$expected > 0, m$observed / m$expected, NA_real_)
+  m
+}
+
+read_if <- function(path) if (file.exists(path)) read.csv(path, stringsAsFactors = FALSE) else NULL
+
+# Data 2(방향 전이)와 Data 1 경로 지도는 아래 작은 요약 파일만 있으면 된다.
+network_ready <- all(file.exists(c(network_routes_path, network_codes_path, network_qap_path,
+                                   network_exceptions_path, network_regional_path, network_regions_path, network_stream_qap_path)))
+# Data 1 확산 지도는 곡별 최초 진입 기록(약 22MB)이 추가로 필요하다. 없으면 Data 1만 비활성화된다.
+entries_ready <- network_ready && file.exists(network_entries_path)
+if (entries_ready) {
+  chart_entries <- read.csv(network_entries_path, stringsAsFactors = FALSE)
+  chart_entries$first_chart_date_in_window <- as.Date(chart_entries$first_chart_date_in_window)
+  track_counts <- sort(table(chart_entries$track_uri), decreasing = TRUE)
+  track_choices <- names(track_counts)[seq_len(min(100, length(track_counts)))]
+} else {
+  chart_entries <- NULL
+  track_choices <- character(0)
+}
+if (network_ready) {
+  market_codes <- read.csv(network_codes_path, stringsAsFactors = FALSE)
+  market_regions <- read.csv(network_regions_path, stringsAsFactors = FALSE)
+  chart_routes <- enrich_routes(read.csv(network_routes_path, stringsAsFactors = FALSE), market_regions)
+  qap_summary <- read.csv(network_qap_path, stringsAsFactors = FALSE)
+  stream_qap <- read.csv(network_stream_qap_path, stringsAsFactors = FALSE)
+  route_exceptions <- read.csv(network_exceptions_path, stringsAsFactors = FALSE)
+  route_exceptions$route_label <- paste(route_exceptions$source_market, route_exceptions$target_market, sep = " → ")
+  regional_summary <- read.csv(network_regional_path, stringsAsFactors = FALSE)
+  rownames(regional_summary) <- regional_summary$comparison
+  iso3_of <- setNames(market_codes$migration_iso3, market_codes$spotify_iso2)
+  route_strength <- country_strength(chart_routes)
+  route_strength$iso3 <- unname(iso3_of[route_strength$market])
+  route_region_matrix <- region_matrix(chart_routes)
+  route_markets <- sort(unique(c(chart_routes$source_market, chart_routes$target_market)))
+  route_region_names <- sort(unique(chart_routes$source_region))
+  region_pair_choices <- c("전체", as.vector(t(outer(route_region_names, route_region_names, paste, sep = " → "))))
+  # 경로 선택 목록은 전이 곡 수가 많은 순서로 둔다.
+  route_choices <- chart_routes$route_label[order(chart_routes$chart_transition_tracks, decreasing = TRUE)]
+} else {
+  chart_routes <- market_codes <- qap_summary <- route_exceptions <- regional_summary <- stream_qap <- NULL
+  route_choices <- route_markets <- character(0)
+  region_pair_choices <- "전체"
+}
+chart_similarity <- read_if(similarity_summary_path)
+chart_similarity_qap <- read_if(similarity_qap_path)
+similarity_coverage <- read_if(similarity_coverage_path)
+similarity_ready <- !is.null(chart_similarity) && !is.null(chart_similarity_qap)
+if (similarity_ready) {
+  # 공통곡 포함/제외 두 모드에서 같은 축·색 범위를 쓰도록 전체 자료 기준으로 고정한다.
+  sim_y_max <- 1.05 * max(chart_similarity$mean_monthly_jaccard, chart_similarity$mean_monthly_jaccard_ex_global)
+  sim_x_max <- 1.03 * max(chart_similarity$geographic_distance_km)
+  sim_mig_range <- range(log1p(chart_similarity$bilateral_migration_flow))
+  sim_qap_value <- function(outcome, effect) {
+    chart_similarity_qap[chart_similarity_qap$outcome == outcome & chart_similarity_qap$effect_tested == effect, , drop = FALSE][1, ]
+  }
+  sim_countries <- sort(unique(c(chart_similarity$country_a, chart_similarity$country_b)))
+} else {
+  sim_countries <- character(0)
+}
+
+# Data 2 첫 화면의 요약 문장 (결과 파일 값에서 만든다).
+data2_overview <- function() {
+  transition_box <- if (network_ready) wellPanel(
+    h4("방향 전이 네트워크 · A→B와 B→A는 다른 간선"),
+    p(strong(sprintf("이주 추정량–차트 전이 부분 QAP r = %s, p = %s",
+                     fmt_r(qap_summary$observed_partial_qap_r[1]), fmt_p(qap_summary$qap_two_sided_p[1])))),
+    p(sprintf("기회 보정 관측/기대 중앙 비율: 지역 내 %.2f / 지역 간 %.2f",
+              regional_summary["within_region", "median_observed_expected_ratio"],
+              regional_summary["across_regions", "median_observed_expected_ratio"])),
+    p(paste0(TXT_TRANSITION_QAP, ". p=.001은 999회 순열에서 가능한 최소값입니다."))
+  ) else wellPanel(h4("방향 전이 결과 파일을 찾을 수 없습니다."))
+  similarity_box <- if (similarity_ready) {
+    a <- sim_qap_value("mean_monthly_jaccard", "geographic_distance"); b <- sim_qap_value("mean_monthly_jaccard", "bilateral_migration")
+    c2 <- sim_qap_value("mean_monthly_jaccard_ex_global", "geographic_distance"); d2 <- sim_qap_value("mean_monthly_jaccard_ex_global", "bilateral_migration")
+    wellPanel(
+      h4("국가별 차트 유사성 · A↔B 무방향, 월별 Jaccard 평균"),
+      p(strong(sprintf("공통곡 포함: 거리 r = %s (p = %s), 이주량 r = %s (p = %s)",
+                       fmt_r(a$partial_qap_r), fmt_p(a$qap_two_sided_p), fmt_r(b$partial_qap_r), fmt_p(b$qap_two_sided_p)))),
+      p(strong(sprintf("공통곡 제외: 거리 r = %s (p = %s), 이주량 r = %s (p = %s)",
+                       fmt_r(c2$partial_qap_r), fmt_p(c2$qap_two_sided_p), fmt_r(d2$partial_qap_r), fmt_p(d2$qap_two_sided_p)))),
+      p(paste0(TXT_SIMILARITY_QAP, "."))
+    )
+  } else wellPanel(h4("차트 유사성 결과 파일을 찾을 수 없습니다."))
+  tagList(
+    h2("Data 2 · 국가 네트워크의 두 결과"),
+    fluidRow(column(6, transition_box), column(6, similarity_box)),
+    div(class = "alert alert-info", paste(TXT_CONTRAST, TXT_CAUSAL))
+  )
+}
+
+# 지도에 방향 경로 한 개를 추가한다. arrow=TRUE이면 도착 지점에 화살표 표식을 둔다.
+add_geo_route <- function(fig, source, target, color, width, opacity, hover, arrow = FALSE, dash = "solid", name = NULL) {
+  fig %>% add_trace(
+    inherit = FALSE,
+    type = "scattergeo", mode = if (arrow) "lines+markers" else "lines",
+    locations = unname(iso3_of[c(source, target)]), locationmode = "ISO-3",
+    line = list(width = width, color = color, dash = dash), opacity = opacity,
+    marker = if (arrow) list(size = c(8, 17), symbol = c("circle", "arrow"), angleref = "previous", color = color) else NULL,
+    text = hover, hoverinfo = "text", name = if (is.null(name)) "" else name, showlegend = !is.null(name)
+  )
+}
 # ---- 5. UI: 사용자가 보는 화면 ---------------------------------------------
 # UI에서 만든 id는 server의 input$id 또는 output$id와 연결된다.
 # 예: sliderInput("K", ...)의 값은 server에서 input$K로 읽는다.
@@ -288,7 +438,10 @@ ui <- navbarPage(
     tags$style(HTML(".tab-content p { font-size: 16px; line-height: 1.5; }"))
   ),
 
-  # [탭 1] 사진 출처와 K를 선택하고 예측, 비교 이미지, Top 5를 확인한다.
+  # PCA를 하나의 최상위 탭으로 묶고 세 가지 shoe 탐색 화면을 안쪽 탭으로 둔다.
+  tabPanel(
+    "PCA",
+    tabsetPanel(
   tabPanel(
     "Shoe Search",
     h2("Find a similar shoe"),
@@ -423,68 +576,122 @@ ui <- navbarPage(
     h4(textOutput("team_accuracy")),
     p("Red = Incorrect | Green = Correct."),
     plotOutput("our_gallery", height = 620)
+  )
+    )
   ),
-  # [탭 4] Project 1 Spotify 데이터 분석
+  # [최상위 탭 2] 국가별 곡 차트 확산
   tabPanel(
-    "Data 1",
-    h2("Chart longevity and global reach"),
-    # 데이터가 바뀌어도 설명의 곡 수가 실제 행 수와 일치하도록 표시한다.
-    p(if (is.null(data1)) "Project 1 Spotify chart data." else sprintf(
-      "A descriptive analysis of %s songs during their first 90 days on national Spotify charts.",
-      format(nrow(data1), big.mark = ",")
-    )),
-
-    # Spotify 파일을 읽지 못했으면 안내만 표시하고 분석 입력은 만들지 않는다.
-    if (is.null(data1)) {
-      tagList(
-        h3("Project 1 data is missing"),
-        p("Add data1.csv beside app.R, then restart.")
-      )
-    } else tagList(
-      fluidRow(
-        column(
-          3,
-          h4("Inputs"),
-          # 연도를 선택하면 아래 요약·표·그래프가 모두 같은 연도로 갱신된다.
-          selectInput("data_year", "Entry year", data1_year_choices),
-          # 활동 기간 그룹을 여러 개 선택할 수 있게 만든다.
-          checkboxGroupInput(
-            "data_duration", "Chart-active days",
-            # cut()으로 만든 구간 이름을 선택지로 사용한다.
-            choices = levels(data1$duration_group),
-            # 처음에는 모든 활동 기간 구간을 선택한다.
-            selected = levels(data1$duration_group)
-          )
-        ),
-        column(
-          9,
-          h3("Do longer-charting songs reach more countries?"),
-          p("Question: How does international reach differ across chart-duration groups?"),
-          p(strong("Why it matters: "),
-            "It shows whether chart persistence and international reach tend to appear together.")
-
-        )
-      ),
-
-      h3("Overall summary"),
-      # 필터를 적용한 전체 곡 수와 평균 진입 국가 수 카드를 표시한다.
-      uiOutput("data_overview"),
-
-      h3("Country reach distribution"),
-      # 국가 도달 구간별 곡 수 막대그래프를 표시한다.
-      plotOutput("data_reach_plot", height = 350),
-
-      h3("Result in numbers"),
-      # 활동 기간별 곡 수·평균 및 중앙 국가 수·10개국 이상 비율을 표시한다.
-      tableOutput("data_summary"),
-
-      h3("Country reach within each duration group"),
-      # 각 활동 기간 안에서 국가 도달 구간이 차지하는 비율을 표시한다.
-      plotOutput("data_plot", height = 430)
+    "Data 1 · Chart diffusion",
+    h2("곡은 어떤 국가에서 먼저 차트에 나타났나?"),
+    p("2017–2022년 국가별 일간 차트에서 곡별 최초 진입을 시간순으로 보여줍니다. 같은 날짜 진입은 동시 진입으로 처리하며, 곡명 데이터가 없어 Spotify URI를 표시합니다."),
+    if (entries_ready) fluidRow(
+      column(4, wellPanel(h4("관측 곡"), h3(format(length(unique(chart_entries$track_uri)), big.mark = ",")))),
+      column(4, wellPanel(h4("최초 진입 기록"), h3(format(nrow(chart_entries), big.mark = ",")))),
+      column(4, wellPanel(h4("활성 시장"), h3(length(unique(chart_entries$country)))))
+    ),
+    if (!entries_ready) tagList(h4("Data 1 확산 지도용 파일(track_country_first_entries_2017_2022.csv)이 없어 이 탭을 표시하지 않습니다."), p("Data 2는 이 파일 없이 작동합니다.")) else tagList(
+      selectInput("diffusion_track", "곡 선택 (Spotify URI) · 관찰 국가 수가 많은 예시", choices = track_choices, width = "100%"),
+      uiOutput("diffusion_date_ui"),
+      plotlyOutput("diffusion_map", height = "500px"),
+      tableOutput("diffusion_table"),
+      hr(),
+      h3("반복적으로 관찰된 국가 간 다음 진입 경로"),
+      fluidRow(column(4, sliderInput("chart_route_min", "최소 전이 곡 수", 10, 500, 100, 10)),
+               column(4, sliderInput("chart_route_n", "상위 경로 수", 10, 100, 40, 5))),
+      plotlyOutput("chart_route_map", height = "520px"),
+      tableOutput("chart_route_table")
     )
   ),
 
-  # [탭 5] AI 사용 내역, 윤리 문구, 팀원별 성찰을 표시한다.
+  # [최상위 탭 3] Data 2: 방향 전이 네트워크 / 국가별 차트 유사성
+  tabPanel(
+    "Data 2 · Networks",
+    data2_overview(),
+    tabsetPanel(
+      tabPanel("방향 전이 네트워크",
+        h2("이주 추정량이 큰 방향쌍에서 차트 전이도 자주 관찰되는가?"),
+        p("2017–2022 · 한 곡이 A국 차트에 처음 관찰된 날 다음의 서로 다른 날짜에 B국에서 처음 관찰되면 A→B 전이 1곡으로 셉니다. 같은 날 진입은 동시 진입으로 두고 순서를 만들지 않습니다."),
+        p(paste(TXT_DISPLAY_SAMPLE, TXT_TRANSITION_QAP, sep = " · ")),
+        if (!network_ready) h4("파생 데이터 파일을 찾을 수 없습니다.") else tagList(
+          tags$details(
+            tags$summary("첫 진입일 스트리밍 층화 QAP (70개 시장·4,830쌍, 각 999회 순열)"),
+            tableOutput("stream_qap_table"), p(TXT_STREAM)
+          ),
+          fluidRow(
+            column(4, selectInput("mobility_market", "국가 (출발 또는 도착)", choices = c("전체", route_markets))),
+            column(4, selectInput("mobility_quadrant", "경로 유형 (72개 시장 전체 중앙값 기준)", c("전체", QUADRANTS))),
+            column(4, selectInput("region_pair", "UN 지역쌍 (출발 → 도착, 아래 히트맵 클릭으로도 선택)", region_pair_choices))
+          ),
+          htmlOutput("mobility_qap_summary"),
+          plotlyOutput("mobility_scatter", height = "540px"),
+          fluidRow(
+            column(6, selectizeInput("mobility_route", "방향 경로 선택 (산점도 점·예외 경로 선택으로도 바뀜)", choices = NULL, width = "100%")),
+            column(6, checkboxInput("route_context", "현재 필터에서 전이 곡 수 상위 25개 경로를 옅게 함께 표시", TRUE))
+          ),
+          plotlyOutput("mobility_route_map", height = "430px"),
+          tableOutput("mobility_route_values"),
+          h3("UN 지역 구조: 기회 보정 관측/기대"),
+          fluidRow(
+            column(5, plotlyOutput("region_ratio_bar", height = "420px"),
+                   p("기대값 = 출발국 전체 유출 전이 × 도착국 전체 유입 전이 ÷ 전체 전이(독립성 기준선). 72개 시장·5,112쌍 기준이며, 지역 내 전이가 기대치를 더 자주 넘는 기술적 패턴일 뿐 지역이 전이를 일으킨다는 검정이 아닙니다.")),
+            column(7, radioButtons("heat_metric", "히트맵 값", c("관측/기대 비율 (셀 합계)" = "ratio", "전이 곡 수 합계" = "count"), inline = TRUE),
+                   plotlyOutput("region_heatmap", height = "470px"),
+                   p("관측/기대 비율의 색 기준선은 1.0(흰색)입니다. 아프리카 4개·오세아니아 2개 시장만 포함되어 해당 셀은 방향쌍이 적습니다. 필터 해제는 위 지역쌍 선택에서 '전체'."))
+          ),
+          h3("국가별 차트 전이 in-strength / out-strength"),
+          p(paste("out-strength = 그 국가가 먼저 관찰된 전이 곡 수 합계, in-strength = 그 국가가 나중에 관찰된 전이 곡 수 합계 (72개 시장 표시 자료).", TXT_STRENGTH)),
+          fluidRow(
+            column(7, plotlyOutput("role_scatter", height = "520px"),
+                   p("BY·IL은 차트 진입 기록이 없어 in/out 강도가 0이므로 산점도에서 제외했습니다. 큰 시장은 차트 활동량 자체가 많아 두 값이 함께 큽니다. 국가 간 비교에는 크기보다 균형 지표(색)를 함께 보세요.")),
+            column(5, selectInput("role_country", "국가 선택 (들어오는·나가는 경로 강조)", c("선택 안 함", route_markets)),
+                   sliderInput("role_top_n", "방향별 표시 경로 수", 3, 20, 8),
+                   plotlyOutput("role_map", height = "420px"))
+          ),
+          htmlOutput("role_summary"),
+          fluidRow(column(6, htmlOutput("role_in_title"), tableOutput("role_in_table")),
+                   column(6, htmlOutput("role_out_title"), tableOutput("role_out_table"))),
+          h3("예외 경로"),
+          p("72개 시장·5,112쌍 기준 분위수로 정의: 이주 추정량 상위 10%이면서 전이 곡 수 하위 25%, 또는 전이 곡 수 상위 10%이면서 이주 추정량 하위 25%. 경로를 고르면 위 지도의 선택 경로가 바뀝니다."),
+          fluidRow(
+            column(6, h4(textOutput("exc_high_migration_title")),
+                   selectInput("exc_high_migration_pick", "지도에서 볼 경로", choices = c("선택" = "")),
+                   tableOutput("mobility_high_migration")),
+            column(6, h4(textOutput("exc_high_chart_title")),
+                   selectInput("exc_high_chart_pick", "지도에서 볼 경로", choices = c("선택" = "")),
+                   tableOutput("mobility_high_chart"))
+          )
+        )
+      ),
+      tabPanel("국가별 차트 유사성",
+        h2("국가 전체 차트 구성은 거리·이주량과 함께 닮는가?"),
+        p("같은 달 두 국가 차트에 오른 곡 목록의 Jaccard 유사도를 국가쌍별로 평균했습니다(무방향 A↔B). 국가 차트 목록의 겹침이지 개인·이주민 집단의 선호가 아닙니다."),
+        p(paste0(TXT_SIMILARITY_QAP, " · 방향 전이(70개 시장·4,830쌍)와 표본이 다릅니다.")),
+        if (!similarity_ready) h4("차트 유사도 분석 파일이 없습니다. code/analyze_country_chart_similarity_migration.py를 실행하세요.") else tagList(
+          if (!is.null(similarity_coverage)) {
+            excluded <- similarity_coverage$country[!as.logical(similarity_coverage$included_in_pair_analysis)]
+            p(sprintf("충분한 월별 관측 기준을 통과하지 못해 제외된 시장 %d개: %s", length(excluded), paste(excluded, collapse = ", ")))
+          },
+          radioButtons("similarity_outcome", "글로벌 공통곡",
+                       c("포함" = "mean_monthly_jaccard", "제외 (한 달에 분석 시장 절반 이상에서 보인 곡 제외)" = "mean_monthly_jaccard_ex_global"), inline = TRUE),
+          tableOutput("chart_similarity_qap"),
+          p("공통곡 포함 시 거리와 약한 음의 연관(r=−0.164, p=.001)이 있고 이주량은 뚜렷한 증거가 없습니다(r=−0.079, p=.254). 공통곡을 빼면 둘 다 뚜렷한 연관 증거가 없습니다(거리 r=−0.073, p=.138; 이주량 r=−0.011, p=.880). 글로벌 히트곡이 거리 관계에 기여했을 가능성은 있으나 이 표만으로 원인을 확정할 수 없습니다."),
+          selectInput("similarity_country", "국가 선택 (해당 국가의 쌍만 강조하고 유사 국가 지도·목록 표시)", choices = c("전체", sim_countries)),
+          plotlyOutput("chart_similarity_scatter", height = "500px"),
+          conditionalPanel("input.similarity_country != '전체'",
+            sliderInput("similarity_top_n", "지도·목록에 표시할 유사 국가 수", 5, 30, 15),
+            plotlyOutput("chart_similarity_map", height = "480px"),
+            tableOutput("chart_similarity_top_pairs")
+          ),
+          conditionalPanel("input.similarity_country == '전체'",
+            p("국가를 선택하면 그 나라와 차트 구성이 비슷한 국가를 지도와 목록으로 볼 수 있습니다."))
+        )
+      )
+    ),
+    hr(),
+    p(paste("분석 단위: Data 1은 Spotify 곡·국가별 차트, Data 2는 국가 간 방향 전이·무방향 차트 유사성 네트워크입니다.", TXT_CAUSAL))
+  ),
+
+  # [최상위 탭 4] AI 사용 내역, 윤리 문구, 팀원별 성찰을 표시한다.
   tabPanel(
     "AI",
     h2("AI disclosure and reflection"),
@@ -996,246 +1203,403 @@ server <- function(input, output, session) {
     shown
   }, striped = TRUE, spacing = "xs", rownames = FALSE)
 
-  # ---- Data 1 탭의 필터, 요약, 그래프 ----------------------
+  # ---- Data 1: 곡별 최초 차트 진입 지도와 반복 경로 ----------------------------
+  diffusion_rows <- reactive({
+    req(entries_ready, input$diffusion_track)
+    d <- chart_entries[chart_entries$track_uri == input$diffusion_track, , drop = FALSE]
+    d[order(d$first_chart_date_in_window), , drop = FALSE]
+  })
 
-  # 연도나 활동 기간 선택이 바뀌면 필터 결과를 다시 계산한다.
-  data_filtered <- reactive({
-    # 연도 입력을 기다리고, 활동 기간을 모두 해제하면 안내를 표시한다.
-    req(data1, input$data_year)
-    validate(need(length(input$data_duration) > 0, "Select at least one duration group."))
-    d <- data1
-    # All이면 전체 데이터를 쓰고, 연도를 골랐을 때만 해당 곡을 남긴다.
-    if (!identical(input$data_year, "All")) {
-      d <- filter(d, entry_year == as.integer(input$data_year))
+  output$diffusion_date_ui <- renderUI({
+    d <- diffusion_rows()
+    dates <- sort(unique(d$first_chart_date_in_window))
+    req(length(dates) > 0)
+    if (length(dates) == 1) return(p(sprintf("모든 국가가 %s에 동시에 처음 관찰됐습니다.", format(dates))))
+    sliderInput("diffusion_date", "지도에 표시할 마지막 진입일", min = min(dates), max = max(dates),
+                value = max(dates), timeFormat = "%Y-%m-%d", width = "100%")
+  })
+
+  output$diffusion_map <- renderPlotly({
+    d <- diffusion_rows()
+    reveal <- if (is.null(input$diffusion_date)) max(d$first_chart_date_in_window) else as.Date(input$diffusion_date)
+    shown <- d[d$first_chart_date_in_window <= reveal, , drop = FALSE]
+    shown$iso3 <- unname(iso3_of[shown$country])
+    shown <- shown[!is.na(shown$iso3), , drop = FALSE]
+    shown$days <- as.numeric(shown$first_chart_date_in_window - min(d$first_chart_date_in_window))
+    plot_ly(shown, type = "scattergeo", locations = ~iso3, locationmode = "ISO-3", mode = "markers",
+            marker = list(size = 10, color = ~days, colorscale = "Viridis", showscale = TRUE,
+                          colorbar = list(title = "첫 진입 후 일수")),
+            text = ~paste0(country, "<br>최초 관찰일 ", first_chart_date_in_window), hoverinfo = "text") %>%
+      layout(title = paste0(input$diffusion_track, " · ", format(reveal), "까지 관찰된 국가 (",
+                            nrow(shown), "개 시장, ", length(unique(d$first_chart_date_in_window)), "개 진입 날짜)"),
+             geo = GEO_LAYOUT, margin = list(l = 0, r = 0, t = 55, b = 0))
+  })
+
+  output$diffusion_table <- renderTable({
+    d <- diffusion_rows()
+    data.frame(`곡 URI` = d$track_uri, 시장 = d$country, `최초 관찰일` = format(d$first_chart_date_in_window), check.names = FALSE)
+  }, striped = TRUE, spacing = "xs")
+
+  repeated_routes <- reactive({
+    req(network_ready, input$chart_route_min, input$chart_route_n)
+    d <- chart_routes[chart_routes$chart_transition_tracks >= input$chart_route_min, , drop = FALSE]
+    head(d[order(d$chart_transition_tracks, decreasing = TRUE), , drop = FALSE], input$chart_route_n)
+  })
+
+  output$chart_route_map <- renderPlotly({
+    d <- repeated_routes()
+    fig <- plot_ly()
+    for (i in seq_len(nrow(d))) {
+      fig <- add_geo_route(fig, d$source_market[i], d$target_market[i], "#4385BE",
+                           max(0.6, min(5, log1p(d$chart_transition_tracks[i]) / 1.5)), 0.45,
+                           sprintf("%s<br>전이 곡 수: %s", d$route_label[i], format(d$chart_transition_tracks[i], big.mark = ",")))
     }
-
-    # 체크한 활동 기간 그룹에 속하는 곡만 남긴다.
-    filter(d, duration_group %in% input$data_duration)
+    fig %>% layout(title = "선 두께는 해당 방향으로 관찰된 전이 곡 수", geo = GEO_LAYOUT, margin = list(l = 0, r = 0, t = 50, b = 0))
   })
 
-  # 필터 적용 후 전체 곡 수와 평균 진입 국가 수
-  output$data_overview <- renderUI({
-    # 현재 연도·활동 기간 필터가 적용된 곡 목록을 가져온다.
-    d <- data_filtered()
+  output$chart_route_table <- renderTable({
+    d <- repeated_routes()
+    data.frame(경로 = d$route_label, `전이 곡 수` = d$chart_transition_tracks, check.names = FALSE)
+  }, striped = TRUE, spacing = "xs")
 
-    # need()의 조건을 만족하지 않으면 해당 출력 계산을 멈추고 안내를 표시한다.
-    validate(
-      need(nrow(d) > 0, "Select at least one duration group.")
-    )
+  # ---- Data 2: 방향 전이 네트워크 -------------------------------------------
+  # 5,112개 경로 목록은 서버 쪽 selectize로 보내 초기 화면을 가볍게 한다.
+  observe({
+    req(network_ready)
+    updateSelectizeInput(session, "mobility_route", choices = route_choices, selected = route_choices[1], server = TRUE)
+  })
 
+  filtered_routes <- reactive({
+    req(network_ready)
+    d <- chart_routes
+    if (!identical(input$mobility_market, "전체")) d <- d[d$source_market == input$mobility_market | d$target_market == input$mobility_market, , drop = FALSE]
+    if (!identical(input$mobility_quadrant, "전체")) d <- d[d$quadrant == input$mobility_quadrant, , drop = FALSE]
+    if (!identical(input$region_pair, "전체")) {
+      parts <- strsplit(input$region_pair, " → ", fixed = TRUE)[[1]]
+      d <- d[d$source_region == parts[1] & d$target_region == parts[2], , drop = FALSE]
+    }
+    d
+  })
+
+  output$stream_qap_table <- renderTable({
+    data.frame(`첫 진입일 스트리밍 구간` = stream_qap$stream_group, `곡 수` = format(stream_qap$songs, big.mark = ","),
+               방향쌍 = format(stream_qap$directed_pairs, big.mark = ","), `전이가 있는 방향쌍` = format(stream_qap$pairs_with_chart_transition, big.mark = ","),
+               `부분 QAP r` = fmt_r(stream_qap$observed_partial_qap_r), p = fmt_p(stream_qap$qap_two_sided_p), check.names = FALSE)
+  }, striped = TRUE, spacing = "xs")
+
+  output$mobility_qap_summary <- renderUI({
     fluidRow(
-      column(
-        6,
-        wellPanel(
-          h4("Total songs"),
-          # 필터 결과의 행 수를 곡 수로 표시하고 천 단위 쉼표를 넣는다.
-          h3(format(nrow(d), big.mark = ","))
-        )
-      ),
-      column(
-        6,
-        wellPanel(
-          h4("Mean countries entered"),
-          # 결측값을 제외한 평균 진입 국가 수를 소수 둘째 자리까지 표시한다.
-          h3(round(mean(d$countries_entered_90,
-                        na.rm = TRUE), 2))
-        )
-      )
+      column(4, wellPanel(h5("전체 표본 QAP 부분 r (필터와 무관)"), h3(fmt_r(qap_summary$observed_partial_qap_r[1])))),
+      column(4, wellPanel(h5("전체 표본 QAP p (999회 순열)"), h3(fmt_p(qap_summary$qap_two_sided_p[1])))),
+      column(4, wellPanel(h5("현재 필터의 방향쌍 (기술 통계)"), h3(sprintf("%s / 5,112", format(nrow(filtered_routes()), big.mark = ","))))),
+      column(12, p("QAP 수치는 70개 시장·4,830쌍 전체에 대한 검정입니다. 필터한 부분 표본을 다시 검정한 값이 아닙니다."))
     )
   })
 
-  # 국가 진입 수별 노래 개수
-  output$data_reach_plot <- renderPlot({
-    # 현재 연도·활동 기간 필터가 적용된 곡 목록을 가져온다.
-    d <- data_filtered()
-
-    # need()의 조건을 만족하지 않으면 해당 출력 계산을 멈추고 안내를 표시한다.
-    validate(
-      need(nrow(d) > 0, "Select at least one duration group.")
-    )
-
-    # 파이프(|>)로 데이터를 다음 처리에 차례로 넘겨 구간별 곡 수를 계산한다.
-    counts <- d |>
-      # 국가 도달 구간이 없는 행은 그래프의 집계에서 제외한다.
-      filter(!is.na(reach_group)) |>
-      # 각 국가 도달 구간에 속한 곡 수를 Songs 열에 저장한다.
-      count(reach_group, name = "Songs")
-
-    print(
-      # 국가 도달 구간을 가로축, 곡 수를 세로축으로 두고 구간별 색상을 지정한다.
-      ggplot(counts, aes(x = reach_group,
-                         y = Songs,
-                         fill = reach_group)) +
-        # 집계한 곡 수를 막대 높이로 표현한다.
-        geom_col(width = 0.65) +
-        # 두 그래프와 모든 필터에서 같은 국가 구간은 같은 색으로 표시한다.
-        scale_fill_manual(values = c("1 country" = "#F8766D", "2-9 countries" = "#00BA38", "10+ countries" = "#619CFF"), drop = FALSE) +
-        # 각 막대 위에 천 단위 쉼표가 있는 곡 수를 표시한다.
-        geom_text(aes(label = scales::comma(Songs)),
-                  vjust = -0.4, size = 4) +
-        scale_y_continuous(
-          labels = scales::comma,
-          # 막대 위 숫자가 잘리지 않도록 세로축 위쪽에 12% 여백을 둔다.
-          expand = expansion(mult = c(0, 0.12))
-        ) +
-        labs(
-          x = "Countries entered",
-          y = "Number of songs"
-        ) +
-        theme_minimal() +
-        # 가로축에 이미 구간명이 있으므로 중복되는 범례를 숨긴다.
-        theme(legend.position = "none")
-    )
-  }, res = 110)
-
-  # 활동 기간별 요약 통계
-  data_summary <- reactive({
-    # 현재 연도·활동 기간 필터가 적용된 곡 목록을 가져온다.
-    d <- data_filtered()
-
-    # need()의 조건을 만족하지 않으면 해당 출력 계산을 멈추고 안내를 표시한다.
-    validate(
-      need(nrow(d) > 0, "Select at least one duration group.")
-    )
-
-    d |>
-      # 활동 기간 그룹별로 묶어 다음 요약 계산을 각각 수행한다.
-      group_by(duration_group) |>
-      summarise(
-        # 해당 활동 기간 그룹에 포함된 곡 수를 센다.
-        Songs = n(),
-        # 결측값을 제외하고 그룹의 평균 진입 국가 수를 구한다.
-        `Mean countries` = mean(countries_entered_90,
-                                na.rm = TRUE),
-        # 국가 수를 정렬했을 때 가운데에 해당하는 값인 중앙값을 구한다.
-        `Median countries` = median(countries_entered_90,
-                                    na.rm = TRUE),
-        # 10개국 이상이면 TRUE(1), 아니면 FALSE(0)이므로 평균이 해당 곡의 비율이다.
-        `Rate reaching 10+ countries` = mean(
-          countries_entered_90 >= 10,
-          na.rm = TRUE
-        ),
-        # 요약이 끝난 결과에서 dplyr의 그룹 묶음을 해제한다.
-        .groups = "drop"
-      ) |>
-      # 표에 보여줄 활동 기간 열 이름을 읽기 쉬운 이름으로 바꾼다.
-      rename(`Duration group` = duration_group)
+  output$mobility_scatter <- renderPlotly({
+    d <- filtered_routes()
+    validate(need(nrow(d) > 0, "현재 필터에 해당하는 방향쌍이 없습니다."))
+    p <- plot_ly(d, x = ~migration_flow_log1p, y = ~log_transitions, color = ~region_type, colors = REGION_TYPE_COLORS,
+                 type = "scatter", mode = "markers", source = "route_scatter", customdata = ~route_label,
+                 # 점 크기는 전체 72개 시장의 최대 전이 곡 수를 기준으로 고정해 필터 사이에서도 비교 가능하게 한다.
+                 marker = list(opacity = 0.6, line = list(width = 0),
+                               size = 4 + 14 * sqrt(d$chart_transition_tracks / max(chart_routes$chart_transition_tracks))),
+                 text = ~paste0(route_label, "<br>추정 이주량 ", format(round(migration_flow_estimate, 1), big.mark = ","),
+                                "<br>전이 곡 수 ", format(chart_transition_tracks, big.mark = ","), "<br>", quadrant),
+                 hoverinfo = "text") %>%
+      layout(title = "방향 국가쌍별 이주 추정량과 차트 전이 (점을 클릭하면 아래 지도에 표시)",
+             xaxis = list(title = "모델 추정 이주량 · log(1+x)"), yaxis = list(title = "차트 전이 곡 수 · log(1+x)"),
+             legend = list(orientation = "h", y = 1.05))
+    event_register(p, "plotly_click")
   })
 
-  # 반응형 요약 통계를 일반 Shiny 표로 변환한다.
-  output$data_summary <- renderTable({
-    # 계산된 요약 통계를 가져와 화면에 표시할 형식만 바꾼다.
-    shown <- data_summary()
+  observeEvent(event_data("plotly_click", source = "route_scatter"), {
+    label <- event_data("plotly_click", source = "route_scatter")$customdata[[1]]
+    if (!is.null(label)) updateSelectizeInput(session, "mobility_route", choices = route_choices, selected = label, server = TRUE)
+  })
 
-    # 평균 국가 수를 소수 첫째 자리까지 반올림한다.
-    shown$`Mean countries` <- round(
-      shown$`Mean countries`, 1
+  selected_edge <- reactive({
+    req(network_ready, input$mobility_route)
+    edge <- chart_routes[chart_routes$route_label == input$mobility_route, , drop = FALSE]
+    req(nrow(edge) == 1)
+    edge
+  })
+
+  output$mobility_route_map <- renderPlotly({
+    edge <- selected_edge()
+    fig <- plot_ly()
+    if (isTRUE(input$route_context)) {
+      ctx <- head(filtered_routes()[order(filtered_routes()$chart_transition_tracks, decreasing = TRUE), , drop = FALSE], 25)
+      for (i in seq_len(nrow(ctx))) {
+        fig <- add_geo_route(fig, ctx$source_market[i], ctx$target_market[i], "#8AA9C1", 1 + ctx$log_transitions[i] / 3, 0.35,
+                             sprintf("%s<br>전이 곡 수 %s", ctx$route_label[i], format(ctx$chart_transition_tracks[i], big.mark = ",")))
+      }
+    }
+    reverse_label <- paste(edge$target_market, edge$source_market, sep = " → ")
+    fig <- add_geo_route(fig, edge$target_market, edge$source_market, "#7A7A7A", 2, 0.8,
+                         sprintf("역방향 %s<br>전이 곡 수 %s", reverse_label, format(edge$reverse_transitions, big.mark = ",")),
+                         dash = "dot", name = paste("역방향", reverse_label))
+    fig <- add_geo_route(fig, edge$source_market, edge$target_market, "#E45756", 4, 1,
+                         sprintf("%s<br>전이 곡 수 %s<br>추정 이주량 %s", edge$route_label, format(edge$chart_transition_tracks, big.mark = ","),
+                                 format(round(edge$migration_flow_estimate, 1), big.mark = ",")),
+                         arrow = TRUE, name = paste("선택", edge$route_label))
+    fig %>% layout(title = paste0("선택 경로 ", edge$route_label, " · 2017–2022"), geo = GEO_LAYOUT,
+                   margin = list(l = 0, r = 0, t = 50, b = 0), legend = list(orientation = "h", y = 0))
+  })
+
+  output$mobility_route_values <- renderTable({
+    edge <- selected_edge()
+    reverse_label <- paste(edge$target_market, edge$source_market, sep = " → ")
+    data.frame(
+      항목 = c("차트 전이 곡 수", "모델 추정 이주량 (2017–2022 평균)", "관측/기대 전이 비율", "UN 지역", "경로 유형", "QAP 표본"),
+      `선택 경로` = c(format(edge$chart_transition_tracks, big.mark = ","), format(round(edge$migration_flow_estimate, 1), big.mark = ","),
+                  if (is.na(edge$obs_exp_ratio)) "계산 불가(기대값 0)" else sprintf("%.2f", edge$obs_exp_ratio),
+                  paste(edge$source_region, "→", edge$target_region), edge$quadrant,
+                  if (edge$in_qap_sample) "포함" else "QAP 표본 밖 (BY·IL)"),
+      역방향 = c(format(edge$reverse_transitions, big.mark = ","), format(round(edge$reverse_migration, 1), big.mark = ","), "", "", "", ""),
+      check.names = FALSE
+    ) %>% setNames(c("항목", edge$route_label, paste("역방향", reverse_label)))
+  }, striped = TRUE, spacing = "xs")
+
+  output$region_ratio_bar <- renderPlotly({
+    d <- regional_summary
+    d$label <- ifelse(d$comparison == "within_region", "지역 내", "지역 간")
+    plot_ly(d, x = ~label, y = ~median_observed_expected_ratio, type = "bar",
+            marker = list(color = unname(REGION_TYPE_COLORS[d$label])),
+            text = ~sprintf("중앙 %.2f<br>기대 초과 %.1f%%", median_observed_expected_ratio, 100 * pairs_above_expected), textposition = "outside",
+            hovertext = ~sprintf("%s<br>방향쌍 %s<br>관측 전이 %s", label, format(directed_pairs, big.mark = ","), format(observed_transitions, big.mark = ",")),
+            hoverinfo = "text") %>%
+      layout(title = "방향쌍 관측/기대 비율의 중앙값", yaxis = list(title = "관측 ÷ 기대", range = c(0, 1.5)), xaxis = list(title = ""),
+             shapes = list(list(type = "line", xref = "paper", x0 = 0, x1 = 1, y0 = 1, y1 = 1, line = list(dash = "dash", color = "#333"))),
+             annotations = list(list(xref = "paper", x = 1, y = 1, text = "기대 = 관측 (1.0)", showarrow = FALSE, yanchor = "bottom", xanchor = "right")))
+  })
+
+  output$region_heatmap <- renderPlotly({
+    m <- route_region_matrix
+    if (identical(input$heat_metric, "count")) {
+      z <- log10(m$observed); labels <- format(m$observed, big.mark = ",")
+      colorscale <- "Blues"; zmid <- NULL; zrange <- range(z)
+      colorbar <- list(title = "전이 곡 수", tickvals = 2:5, ticktext = c("100", "1천", "1만", "10만"))
+    } else {
+      z <- log2(m$ratio); labels <- sprintf("%.2f", m$ratio)
+      limit <- max(abs(z), na.rm = TRUE)
+      colorscale <- list(c(0, "#2166AC"), c(0.5, "#F7F7F7"), c(1, "#B2182B")); zmid <- 0; zrange <- c(-limit, limit)
+      colorbar <- list(title = "관측/기대", tickvals = log2(c(0.5, 0.75, 1, 1.5, 2)), ticktext = c("0.5", "0.75", "1.0", "1.5", "2.0"))
+    }
+    hover <- sprintf("%s → %s<br>방향쌍 %s<br>관측 전이 %s<br>기대 전이 %s<br>관측/기대 %.2f", m$source_region, m$target_region,
+                     format(m$pairs, big.mark = ","), format(m$observed, big.mark = ","), format(round(m$expected), big.mark = ","), m$ratio)
+    selected <- if (identical(input$region_pair, "전체")) NULL else strsplit(input$region_pair, " → ", fixed = TRUE)[[1]]
+    p <- plot_ly(x = m$target_region, y = m$source_region, z = z, type = "heatmap", source = "region_heat",
+                 colorscale = colorscale, zmid = zmid, zmin = zrange[1], zmax = zrange[2], colorbar = colorbar,
+                 text = hover, hoverinfo = "text", xgap = 2, ygap = 2) %>%
+      add_annotations(x = m$target_region, y = m$source_region, text = labels, showarrow = FALSE, font = list(size = 11, color = "#111")) %>%
+      layout(title = "출발 지역(세로) × 도착 지역(가로) · 셀을 클릭하면 위 지역쌍 필터에 적용",
+             xaxis = list(title = "도착 UN 지역", type = "category"), yaxis = list(title = "출발 UN 지역", type = "category", autorange = "reversed"),
+             shapes = if (is.null(selected)) list() else list(list(type = "rect", xref = "x", yref = "y",
+                       x0 = match(selected[2], sort(unique(m$target_region))) - 1.5, x1 = match(selected[2], sort(unique(m$target_region))) - 0.5,
+                       y0 = match(selected[1], sort(unique(m$source_region))) - 1.5, y1 = match(selected[1], sort(unique(m$source_region))) - 0.5,
+                       line = list(color = "#111", width = 3))))
+    event_register(p, "plotly_click")
+  })
+
+  observeEvent(event_data("plotly_click", source = "region_heat"), {
+    ev <- event_data("plotly_click", source = "region_heat")
+    if (!is.null(ev$x) && !is.null(ev$y)) updateSelectInput(session, "region_pair", selected = paste(ev$y, ev$x, sep = " → "))
+  })
+
+  output$role_scatter <- renderPlotly({
+    s <- route_strength[route_strength$total_strength > 0, , drop = FALSE]
+    lo <- max(1, 0.8 * min(s$out_strength, s$in_strength)); hi <- 1.2 * max(s$out_strength, s$in_strength)
+    p <- plot_ly(s, x = ~out_strength, y = ~in_strength, type = "scatter", mode = "markers+text", text = ~market,
+                 textposition = "top center", textfont = list(size = 9), source = "role_scatter", customdata = ~market,
+                 marker = list(size = ~6 + 24 * sqrt(total_strength / max(total_strength)), color = ~balance, cmin = -1, cmax = 1,
+                               colorscale = list(c(0, IN_COLOR), c(0.5, "#EEEEEE"), c(1, OUT_COLOR)), showscale = TRUE,
+                               colorbar = list(title = "(out−in)/(out+in)"), line = list(width = 0.5, color = "#555")),
+                 hovertext = ~sprintf("%s<br>out %s<br>in %s<br>균형 %.2f", market, format(out_strength, big.mark = ","), format(in_strength, big.mark = ","), balance),
+                 hoverinfo = "text") %>%
+      add_trace(x = c(lo, hi), y = c(lo, hi), type = "scatter", mode = "lines", line = list(dash = "dash", color = "#999"),
+                hoverinfo = "skip", inherit = FALSE, showlegend = FALSE) %>%
+      layout(title = "점 크기 = 총 연결량, 색 = in/out 균형 (점을 클릭하면 국가 선택)", showlegend = FALSE,
+             xaxis = list(title = "out-strength (먼저 관찰된 전이 곡 수, log)", type = "log"),
+             yaxis = list(title = "in-strength (나중에 관찰된 전이 곡 수, log)", type = "log"))
+    event_register(p, "plotly_click")
+  })
+
+  observeEvent(event_data("plotly_click", source = "role_scatter"), {
+    market <- event_data("plotly_click", source = "role_scatter")$customdata[[1]]
+    if (!is.null(market) && market %in% route_markets) updateSelectInput(session, "role_country", selected = market)
+  })
+
+  role_routes <- reactive({
+    req(network_ready, input$role_country, input$role_country != "선택 안 함")
+    top_routes <- function(d) head(d[order(d$chart_transition_tracks, decreasing = TRUE), , drop = FALSE], input$role_top_n)
+    list(incoming = top_routes(chart_routes[chart_routes$target_market == input$role_country, , drop = FALSE]),
+         outgoing = top_routes(chart_routes[chart_routes$source_market == input$role_country, , drop = FALSE]))
+  })
+
+  output$role_map <- renderPlotly({
+    # BY·IL은 전이가 0이라 균형을 정의할 수 없으므로 색칠하지 않는다.
+    s <- route_strength[!is.na(route_strength$balance), , drop = FALSE]
+    fig <- plot_ly(type = "choropleth", locations = s$iso3, z = s$balance, zmin = -1, zmax = 1, text = s$market,
+                   colorscale = list(c(0, IN_COLOR), c(0.5, "#EEEEEE"), c(1, OUT_COLOR)), marker = list(line = list(color = "#FFF")),
+                   colorbar = list(title = "in ← → out", len = 0.6),
+                   hovertext = sprintf("%s<br>out %s<br>in %s<br>균형 %.2f", s$market, format(s$out_strength, big.mark = ","), format(s$in_strength, big.mark = ","), s$balance),
+                   hoverinfo = "text")
+    title <- "국가별 in/out 균형"
+    if (!identical(input$role_country, "선택 안 함")) {
+      r <- role_routes()
+      for (i in seq_len(nrow(r$incoming))) {
+        e <- r$incoming[i, ]
+        fig <- add_geo_route(fig, e$source_market, e$target_market, IN_COLOR, 1 + e$log_transitions / 2.5, 0.8,
+                             sprintf("들어오는 %s<br>전이 곡 수 %s", e$route_label, format(e$chart_transition_tracks, big.mark = ",")), arrow = TRUE)
+      }
+      for (i in seq_len(nrow(r$outgoing))) {
+        e <- r$outgoing[i, ]
+        fig <- add_geo_route(fig, e$source_market, e$target_market, OUT_COLOR, 1 + e$log_transitions / 2.5, 0.8,
+                             sprintf("나가는 %s<br>전이 곡 수 %s", e$route_label, format(e$chart_transition_tracks, big.mark = ",")), arrow = TRUE)
+      }
+      title <- paste0(title, " · ", input$role_country, ": 파랑=들어오는, 주황=나가는")
+    }
+    fig %>% layout(title = title, geo = GEO_LAYOUT, margin = list(l = 0, r = 0, t = 40, b = 0))
+  })
+
+  output$role_summary <- renderUI({
+    req(!identical(input$role_country, "선택 안 함"))
+    s <- route_strength[route_strength$market == input$role_country, ]
+    if (is.na(s$balance)) return(p(sprintf("%s: 차트 진입 기록이 없어 강도가 0입니다.", s$market)))
+    p(sprintf("%s: out-strength %s · in-strength %s · 균형 %.2f", s$market, format(s$out_strength, big.mark = ","), format(s$in_strength, big.mark = ","), s$balance))
+  })
+
+  route_table <- function(d) data.frame(경로 = d$route_label, `전이 곡 수` = d$chart_transition_tracks,
+                                        `추정 이주량` = round(d$migration_flow_estimate, 1), `UN 지역` = d$region_type, check.names = FALSE)
+  output$role_in_title <- renderUI({ req(!identical(input$role_country, "선택 안 함")); h4(sprintf("%s로 들어오는 경로 (먼저 관찰된 국가 → %s)", input$role_country, input$role_country)) })
+  output$role_out_title <- renderUI({ req(!identical(input$role_country, "선택 안 함")); h4(sprintf("%s에서 나가는 경로 (%s → 나중에 관찰된 국가)", input$role_country, input$role_country)) })
+  output$role_in_table <- renderTable(route_table(role_routes()$incoming), striped = TRUE, spacing = "xs")
+  output$role_out_table <- renderTable(route_table(role_routes()$outgoing), striped = TRUE, spacing = "xs")
+
+  exception_block <- function(case) {
+    d <- route_exceptions[route_exceptions$case == case, , drop = FALSE]
+    if (!identical(input$mobility_market, "전체")) d <- d[d$source_market == input$mobility_market | d$target_market == input$mobility_market, , drop = FALSE]
+    d
+  }
+  exception_table <- function(d) data.frame(경로 = d$route_label, `전이 곡 수` = d$chart_transition_tracks, `추정 이주량` = round(d$migration_flow_estimate, 1),
+                                            `출발 지역` = d$source_region, `도착 지역` = d$target_region, check.names = FALSE)
+  observe({
+    req(network_ready)
+    updateSelectInput(session, "exc_high_migration_pick", choices = c("선택" = "", exception_block("high_migration_low_chart_transition")$route_label))
+    updateSelectInput(session, "exc_high_chart_pick", choices = c("선택" = "", exception_block("high_chart_transition_low_migration")$route_label))
+  })
+  for (pick in c("exc_high_migration_pick", "exc_high_chart_pick")) local({
+    id <- pick
+    observeEvent(input[[id]], {
+      if (nzchar(input[[id]])) updateSelectizeInput(session, "mobility_route", choices = route_choices, selected = input[[id]], server = TRUE)
+    })
+  })
+  output$exc_high_migration_title <- renderText(sprintf("이주 추정량은 큰데 전이는 적은 경로 · %d개", nrow(exception_block("high_migration_low_chart_transition"))))
+  output$exc_high_chart_title <- renderText(sprintf("전이는 많은데 이주 추정량은 작은 경로 · %d개", nrow(exception_block("high_chart_transition_low_migration"))))
+  output$mobility_high_migration <- renderTable(exception_table(exception_block("high_migration_low_chart_transition")), striped = TRUE, spacing = "xs")
+  output$mobility_high_chart <- renderTable(exception_table(exception_block("high_chart_transition_low_migration")), striped = TRUE, spacing = "xs")
+
+  # ---- Data 2: 국가별 차트 유사성 ------------------------------------------
+  similarity_view <- reactive({
+    req(similarity_ready, input$similarity_outcome)
+    d <- chart_similarity
+    d$similarity <- d[[input$similarity_outcome]]
+    d$log_migration <- log1p(d$bilateral_migration_flow)
+    d$pair <- paste(d$country_a, d$country_b, sep = " ↔ ")
+    d$is_focus <- d$country_a == input$similarity_country | d$country_b == input$similarity_country
+    d
+  })
+  similarity_mode_label <- reactive(if (identical(input$similarity_outcome, "mean_monthly_jaccard")) "포함" else "제외")
+
+  output$chart_similarity_qap <- renderTable({
+    req(similarity_ready)
+    d <- chart_similarity_qap
+    data.frame(
+      현재 = ifelse(d$outcome == input$similarity_outcome, "●", ""),
+      유사도 = ifelse(d$outcome == "mean_monthly_jaccard", "공통곡 포함", "공통곡 제외"),
+      `검정 효과` = ifelse(d$effect_tested == "geographic_distance", "거리 (이주량·언어·지역·차트 규모 차이 통제)", "이주량 (거리·언어·지역·차트 규모 차이 통제)"),
+      `부분 QAP r` = fmt_r(d$partial_qap_r), p = fmt_p(d$qap_two_sided_p), 국가쌍 = format(d$pairs, big.mark = ","), check.names = FALSE
     )
+  }, striped = TRUE, spacing = "xs")
 
-    # 중앙값을 소수 첫째 자리까지 반올림한다.
-    shown$`Median countries` <- round(
-      shown$`Median countries`, 1
-    )
+  output$chart_similarity_scatter <- renderPlotly({
+    d <- similarity_view()
+    focus <- input$similarity_country
+    hover <- function(x) sprintf("%s<br>유사도 %.3f<br>거리 %s km<br>양방향 추정 이주량 %s<br>비교 월 %d<br>주요 언어 공유 %s",
+                                 x$pair, x$similarity, format(round(x$geographic_distance_km), big.mark = ","),
+                                 format(round(x$bilateral_migration_flow, 1), big.mark = ","), x$months_compared, x$shared_major_language)
+    shown <- if (identical(focus, "전체")) d else d[d$is_focus, , drop = FALSE]
+    fig <- plot_ly()
+    if (!identical(focus, "전체")) {
+      rest <- d[!d$is_focus, , drop = FALSE]
+      fig <- fig %>% add_trace(data = rest, x = ~geographic_distance_km, y = ~similarity, type = "scatter", mode = "markers",
+                               name = "다른 국가쌍", marker = list(color = "#D5D8DC", size = 5), text = hover(rest), hoverinfo = "text")
+    }
+    fig %>% add_trace(data = shown, x = ~geographic_distance_km, y = ~similarity, type = "scatter", mode = "markers",
+                      name = if (identical(focus, "전체")) "국가쌍" else focus, text = hover(shown), hoverinfo = "text",
+                      marker = list(size = if (identical(focus, "전체")) 6 else 9, opacity = 0.85, color = shown$log_migration,
+                                    colorscale = "Viridis", cmin = sim_mig_range[1], cmax = sim_mig_range[2], showscale = TRUE,
+                                    colorbar = list(title = "양방향 추정 이주량<br>log(1+x)"),
+                                    line = list(width = if (identical(focus, "전체")) 0 else 0.5, color = "#333"))) %>%
+      layout(title = sprintf("국가 간 거리와 월별 차트 Jaccard 평균 · 공통곡 %s (두 모드 축·색 범위 동일)", similarity_mode_label()),
+             xaxis = list(title = "국가 간 거리(km)", range = c(0, sim_x_max)), yaxis = list(title = "월별 차트 Jaccard 유사도 평균", range = c(0, sim_y_max)),
+             showlegend = !identical(focus, "전체"), legend = list(orientation = "h", y = 1.05))
+  })
 
-    # 0~1 비율에 100을 곱하고 % 기호를 붙여 표시한다.
-    shown$`Rate reaching 10+ countries` <- paste0(
-      round(100 * shown$`Rate reaching 10+ countries`, 1),
-      "%"
-    )
+  similarity_top <- reactive({
+    req(!identical(input$similarity_country, "전체"), input$similarity_top_n)
+    focus <- input$similarity_country
+    d <- similarity_view()
+    d <- d[d$is_focus, , drop = FALSE]
+    d$other_country <- ifelse(d$country_a == focus, d$country_b, d$country_a)
+    focus_first <- d$country_a == focus
+    d$lon_focus <- ifelse(focus_first, d$longitude_a, d$longitude_b); d$lat_focus <- ifelse(focus_first, d$latitude_a, d$latitude_b)
+    d$lon_other <- ifelse(focus_first, d$longitude_b, d$longitude_a); d$lat_other <- ifelse(focus_first, d$latitude_b, d$latitude_a)
+    head(d[order(d$similarity, decreasing = TRUE), , drop = FALSE], input$similarity_top_n)
+  })
 
-    shown
-  }, striped = TRUE, spacing = "xs", rownames = FALSE)
+  output$chart_similarity_map <- renderPlotly({
+    d <- similarity_top()
+    focus <- input$similarity_country
+    fig <- plot_ly()
+    for (i in seq_len(nrow(d))) {
+      fig <- fig %>% add_trace(type = "scattergeo", mode = "lines", lon = c(d$lon_focus[i], d$lon_other[i]), lat = c(d$lat_focus[i], d$lat_other[i]),
+        line = list(width = 1 + 8 * d$similarity[i] / sim_y_max, color = "#3C78A8"), opacity = 0.6, showlegend = FALSE, hoverinfo = "text",
+        text = sprintf("%s ↔ %s<br>유사도 %.3f<br>거리 %s km<br>추정 이주량 %s<br>비교 월 %d", focus, d$other_country[i], d$similarity[i],
+                       format(round(d$geographic_distance_km[i]), big.mark = ","), format(round(d$bilateral_migration_flow[i], 1), big.mark = ","), d$months_compared[i]))
+    }
+    fig %>% add_trace(type = "scattergeo", mode = "markers+text", lon = d$lon_other, lat = d$lat_other, text = d$other_country, textposition = "top center",
+                      marker = list(size = 10, color = d$similarity, colorscale = "Blues", cmin = 0, cmax = sim_y_max, showscale = TRUE, colorbar = list(title = "유사도")),
+                      hovertext = sprintf("%s · 유사도 %.3f", d$other_country, d$similarity), hoverinfo = "text", showlegend = FALSE) %>%
+      layout(title = sprintf("%s와 차트 구성이 비슷한 상위 %d개국 · 공통곡 %s", focus, nrow(d), similarity_mode_label()),
+             geo = GEO_LAYOUT, margin = list(l = 0, r = 0, t = 45, b = 0))
+  })
 
-  # 활동 기간별 국가 진입 구간 비율 (기간별 합계 100%)
-  output$data_plot <- renderPlot({
-    # 현재 연도·활동 기간 필터가 적용된 곡 목록을 가져온다.
-    d <- data_filtered()
-
-    # need()의 조건을 만족하지 않으면 해당 출력 계산을 멈추고 안내를 표시한다.
-    validate(
-      need(nrow(d) > 0, "Select at least one duration group.")
-    )
-
-    # 세 구간 전체로 기간별 비율을 계산해 1개국도 분모에 포함한다.
-    all_counts <- d |>
-      filter(!is.na(reach_group)) |>
-      mutate(
-        duration_group = droplevels(duration_group),
-        reach_group = factor(
-          reach_group,
-          levels = c("1 country", "2-9 countries", "10+ countries")
-        )
-      ) |>
-      count(duration_group, reach_group, name = "Songs", .drop = FALSE) |>
-      group_by(duration_group) |>
-      mutate(share = Songs / sum(Songs)) |>
-      ungroup()
-
-    # 그래프에는 2–9개국과 10개국 이상만 표시하고 1개국 막대는 숨긴다.
-    counts <- all_counts |>
-      filter(reach_group %in% c("2-9 countries", "10+ countries")) |>
-      mutate(reach_group = factor(
-        reach_group,
-        levels = c("2-9 countries", "10+ countries")
-      ))
-
-    validate(
-      need(nrow(counts) > 0, "No songs have entered 2 or more countries.")
-    )
-
-    print(
-      ggplot(
-        counts,
-        aes(x = duration_group,
-            y = share,
-            fill = reach_group)
-      ) +
-        # 각 기간 안에서 두 구간의 비율을 별도 막대로 나란히 표시한다.
-        geom_col(position = position_dodge(width = 0.85), width = 0.75) +
-        # 각 막대 위에 기간별 비율을 표시한다.
-        geom_text(
-          aes(label = ifelse(share > 0,
-                             scales::percent(share, accuracy = 1),
-                             "")),
-          position = position_dodge(width = 0.85),
-          vjust = -0.35,
-          size = 4
-        ) +
-        # 첫 그래프의 기본 색상 순서(1개국, 2–9개국, 10개국 이상)에 맞춘다.
-        scale_fill_manual(values = c(
-          "2-9 countries" = "#00BA38",
-          "10+ countries" = "#619CFF"
-        )) +
-        # 비율 눈금의 최댓값을 60%로 두고 라벨 공간을 위해 위쪽 여백을 둔다.
-        scale_y_continuous(
-          labels = scales::percent,
-          limits = c(0, 0.6),
-          expand = expansion(mult = c(0, 0.12))
-        ) +
-        labs(
-          x = "Chart-active days",
-          y = "Share of all songs (including 1-country songs)",
-          fill = "Countries entered"
-        ) +
-        theme_minimal()
-    )
-  }, res = 110)
+  output$chart_similarity_top_pairs <- renderTable({
+    d <- similarity_top()
+    data.frame(국가 = d$other_country, 유사도 = round(d$similarity, 3), `거리(km)` = round(d$geographic_distance_km),
+               `양방향 추정 이주량` = round(d$bilateral_migration_flow, 1), `주요 언어 공유` = d$shared_major_language,
+               `비교 월` = d$months_compared, check.names = FALSE)
+  }, striped = TRUE, spacing = "xs")
 
   # ---- AI 탭의 정적 표 ------------------------------------------------------
   # 팀이 실제로 수행한 AI 활용과 검토 내용을 표로 표시한다.
   output$ai_table <- renderTable(data.frame(
-    Tab = c("Shoe Search", "Explain PCA", "Our Shoes", "Data 1"),
+    Tab = c("Shoe Search", "Explain PCA", "Our Shoes", "Data 1 · Chart diffusion", "Data 2 · Networks"),
     `What AI did` = c(
       "AI generated the code for image preprocessing, PCA-based similarity search, Top 5 matching, and category prediction.",
       "AI generated the code for the required PCA visualizations in Steps 1–6 and the additional cumulative explained variance graph.",
       "AI generated the code for image preprocessing, PCA-based similarity search, Top 5 matching, category prediction, and team test accuracy visualization.",
-      "AI generated the code for the Spotify data filters, summary cards and tables, and country reach charts. It also simplified unused code and ran automated checks."
+      "AI implemented the interactive chart-entry map, date selector, directed transition map and route filters using precomputed Spotify chart data.",
+      "AI implemented the directed-transition scatterplot linked to the route map, UN region heatmap filter, country in/out-strength views, exception routes, and the chart-similarity comparison with fixed axes."
     ),
     `What we did` = c(
       "We unpacked the end-to-end PCA code using the concepts learned in class and verified each stage. To make the prediction process easier to understand, we added Top 5 images, category-vote and tie-break explanations, reorganized the results, and compared K values using our team photos before choosing K=42 as the default.",
       "We followed the instructor’s requirements for Steps 1–6. After discussing visualization options with our teammates, we chose to add a cumulative explained variance graph to help users understand how much variation is retained as K increases.",
       "We collected 12 real shoe photos and tested K values from 1 to 100. Although K=42 achieved the highest category classification accuracy (83.3%), we discovered that some Best Matches looked visually different from the input shoes. Through this observation, we identified a limitation of the model, as classification accuracy alone does not fully reflect visual similarity.",
-      "We defined the question and grouping criteria and adjusted the charts to compare country reach across duration groups. We kept all songs in the denominator when displaying the shares reaching two or more countries and interpreted the results as descriptive associations rather than causation."
+      "We chose the question of how songs appear across country charts and reviewed first-entry dates and simultaneous arrivals as the event definition.",
+      "We compared the derived chart-transition network with estimated international mobility and interpreted QAP as an association, not a causal effect."
     ), check.names = FALSE
   ))
   # 팀원별 AI 사용 성찰을 표로 표시한다.

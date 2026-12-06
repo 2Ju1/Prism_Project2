@@ -1,5 +1,0 @@
-effect_tested,pairs,partial_qap_r,qap_permutations,qap_two_sided_p,null_95pct_low,null_95pct_high,controls,outcome
-geographic_distance,1540,-0.16440556418360971,999,0.001,-0.09720546160827655,0.08625473692315044,"bilateral_migration_log, shared_major_language, same_un_region, abs_log_chart_volume_difference",mean_monthly_jaccard
-bilateral_migration,1540,-0.07921431466556417,999,0.254,-0.13469393698580362,0.1320320453675646,"log_geographic_distance, shared_major_language, same_un_region, abs_log_chart_volume_difference",mean_monthly_jaccard
-geographic_distance,1540,-0.07305160945649852,999,0.138,-0.11619931535286003,0.08256873086878477,"bilateral_migration_log, shared_major_language, same_un_region, abs_log_chart_volume_difference",mean_monthly_jaccard_ex_global
-bilateral_migration,1540,-0.01080887463421947,999,0.88,-0.13447540557507745,0.12759013953879986,"log_geographic_distance, shared_major_language, same_un_region, abs_log_chart_volume_difference",mean_monthly_jaccard_ex_global

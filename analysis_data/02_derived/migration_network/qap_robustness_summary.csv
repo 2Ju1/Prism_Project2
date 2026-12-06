@@ -1,2 +1,0 @@
-active_markets,directed_pairs,observed_partial_qap_r,qap_permutations,qap_two_sided_p,null_95pct_low,null_95pct_high,controls,note
-70,4830,0.31397985585067406,999,0.001,-0.03242155899945331,0.03590850387536791,"origin/destination fixed effects, log geographic distance, shared UN region",QAP association test; migration estimates are modeled; not causal

@@ -1,4 +1,0 @@
-stream_group,songs,directed_pairs,pairs_with_chart_transition,observed_partial_qap_r,qap_permutations,qap_two_sided_p,null_95pct_low,null_95pct_high,controls,initial_popularity_control
-낮음,48871,4830,4372,0.2492508562841845,999,0.001,-0.02972224710179881,0.03363905562879548,"origin/destination fixed effects, log geographic distance, shared UN region",stratified by log1p streams on first chart-entry day across simultaneous first-entry markets
-중간,48870,4830,4452,0.2394902312995617,999,0.001,-0.03452585266019817,0.038443244346814086,"origin/destination fixed effects, log geographic distance, shared UN region",stratified by log1p streams on first chart-entry day across simultaneous first-entry markets
-높음,48871,4830,4809,0.2748852330864904,999,0.001,-0.027424806640725632,0.03527216656795365,"origin/destination fixed effects, log geographic distance, shared UN region",stratified by log1p streams on first chart-entry day across simultaneous first-entry markets

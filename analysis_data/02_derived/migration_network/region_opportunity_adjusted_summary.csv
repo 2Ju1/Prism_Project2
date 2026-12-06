@@ -1,3 +1,0 @@
-comparison,directed_pairs,observed_transitions,mean_transitions_per_pair,median_observed_expected_ratio,mean_observed_expected_ratio,pairs_above_expected
-within_region,1462,173028,118.35020519835841,1.1805075739859494,1.432603442822947,0.6662106703146374
-across_regions,3650,246851,67.63041095890411,0.7398352534952266,0.8152209899876939,0.2550684931506849
